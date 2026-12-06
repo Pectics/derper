@@ -30,7 +30,7 @@ if [[ $CAN_PUBLISH == true ]]; then
     trap 'rm -f "$error_file"' EXIT
     if ! versions=$(gh api --paginate --slurp \
         "$package/versions?per_page=100" 2>"$error_file"); then
-        if ! rg -q 'HTTP 404' "$error_file"; then
+        if ! grep -Fq '(HTTP 404)' "$error_file"; then
             cat "$error_file" >&2
             exit 1
         fi
