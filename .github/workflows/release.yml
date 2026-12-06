@@ -1,0 +1,163 @@
+name: Build and publish
+
+on:
+  schedule:
+    - cron: '27 3,15 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Released Tailscale tag (empty uses the latest stable release)'
+        type: string
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: derper-${{ github.event_name == 'pull_request' && github.ref || 'publication' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      revision: ${{ steps.release.outputs.revision }}
+      build: ${{ steps.release.outputs.build }}
+      publish: ${{ steps.release.outputs.publish }}
+      existing: ${{ steps.release.outputs.existing }}
+      promote: ${{ steps.release.outputs.promote }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Resolve the upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          CAN_PUBLISH: ${{ github.repository == 'Pectics/derper' && github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        run: bash .github/scripts/resolve-release.sh
+
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build both platforms
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          REVISION: ${{ needs.resolve.outputs.revision }}
+        run: |
+          docker buildx create --use --driver docker-container
+          docker buildx build --platform linux/amd64,linux/arm64 \
+            --build-arg "TAILSCALE_VERSION=$VERSION" \
+            --build-arg "TAILSCALE_REVISION=$REVISION" \
+            --build-arg "BUILD_REVISION=$GITHUB_SHA" \
+            --output "type=oci,dest=$RUNNER_TEMP/derper.oci.tar,oci-mediatypes=true" .
+          docker buildx build --platform linux/amd64,linux/arm64 --target tests \
+            --build-arg "TAILSCALE_VERSION=$VERSION" \
+            --build-arg "TAILSCALE_REVISION=$REVISION" \
+            --output "type=local,dest=$RUNNER_TEMP/probes" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: derper-oci
+          path: ${{ runner.temp }}/derper.oci.tar
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: derper-probes
+          path: ${{ runner.temp }}/probes
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  test:
+    name: Container tests (${{ matrix.arch }})
+    needs: [resolve, build]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: derper-oci
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: derper-probes
+          path: ${{ runner.temp }}/probes
+      - name: Load and test the built image
+        env:
+          ARCH: ${{ matrix.arch }}
+          DERPER_IMAGE: derper:ci
+          DERPER_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          skopeo --override-os linux --override-arch "$ARCH" copy \
+            "oci-archive:$RUNNER_TEMP/derper.oci.tar" \
+            "docker-archive:$RUNNER_TEMP/derper-test.tar:$DERPER_IMAGE"
+          docker load --input "$RUNNER_TEMP/derper-test.tar"
+          test "$(docker image inspect --format '{{.Architecture}}' "$DERPER_IMAGE")" = "$ARCH"
+          probe="$RUNNER_TEMP/probes/linux_$ARCH/derper-tests"
+          chmod +x "$probe"
+          "$probe" -test.v -test.timeout=2m
+
+  publish:
+    needs: [resolve, build, test]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      needs.resolve.outputs.publish == 'true' &&
+      (needs.test.result == 'success' ||
+        (needs.resolve.outputs.build == 'false' && needs.resolve.outputs.existing == 'true'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.resolve.outputs.existing == 'false'
+        with:
+          name: derper-oci
+          path: ${{ runner.temp }}
+      - name: Publish the tested OCI index
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+          IMAGE: ghcr.io/pectics/derper
+          VERSION: ${{ needs.resolve.outputs.version }}
+          EXISTING: ${{ needs.resolve.outputs.existing }}
+          PROMOTE: ${{ needs.resolve.outputs.promote }}
+          REGISTRY_AUTH_FILE: ${{ runner.temp }}/ghcr-auth.json
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y skopeo
+          printf '%s' "$GHCR_TOKEN" | skopeo login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
+
+          if [[ $EXISTING == false ]]; then
+            skopeo copy --all --preserve-digests \
+              "oci-archive:$RUNNER_TEMP/derper.oci.tar" "docker://$IMAGE:$VERSION"
+          fi
+
+          if [[ $PROMOTE == true ]]; then
+            skopeo copy --all --preserve-digests "docker://$IMAGE:$VERSION" "docker://$IMAGE:latest"
+          fi

@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!LICENSE
+!scripts/
+!scripts/collect-notices.sh
+!tests/
+!tests/derper_test.go
